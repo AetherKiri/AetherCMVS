@@ -73,6 +73,11 @@ fn open_game_savedata(
     }
     if legacy.try_exists()? {
         let source = ProfileSystemSave::open_with_fs(legacy, root, fs.clone())?;
+        if regular_file(&source.directory().join(HISTORICAL_PENDING))? {
+            // The game can become writable between attempts. Finish the
+            // Preview import before using any of its files to seed savedata.
+            seed_preview(&source, root, historical, fs.clone())?;
+        }
         if historical.is_none() || has_established_saves(source.directory())? {
             import_profile(&profile, &source)?;
             return Ok(profile);
@@ -519,6 +524,51 @@ mod tests {
         if let Err(error) = result {
             std::panic::resume_unwind(error);
         }
+    }
+
+    #[test]
+    fn writable_game_does_not_import_an_unfinished_preview_bank() {
+        let root = Fixture::new();
+        let historical = root.0.join("historical");
+        let other = root.0.join("other");
+        fs::create_dir(&historical).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::create_dir(root.legacy()).unwrap();
+        fs::write(historical.join("save001.dat"), b"historical one").unwrap();
+        fs::write(historical.join("save002.dat"), b"historical two").unwrap();
+        fs::write(other.join("save002.dat"), b"another bank").unwrap();
+        fs::write(root.legacy().join("save001.dat"), b"historical one").unwrap();
+        fs::write(
+            root.legacy().join(HISTORICAL_PENDING),
+            fs::canonicalize(&historical).unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let absent = game_savedata(&root.game(), &root.legacy()).err().unwrap();
+        assert_eq!(absent.kind(), io::ErrorKind::NotFound);
+        assert!(game_savedata_with_legacy(&root.game(), &root.legacy(), &other).is_err());
+        assert!(!root.savedata().join("save001.dat").exists());
+        assert!(!root.savedata().join(IMPORTED).exists());
+        fs::write(root.savedata().join("save001.dat"), b"current local one").unwrap();
+        let opened = game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).unwrap();
+        assert_eq!(
+            opened.directory(),
+            fs::canonicalize(root.savedata()).unwrap()
+        );
+        assert_eq!(
+            fs::read(root.savedata().join("save001.dat")).unwrap(),
+            b"current local one"
+        );
+        assert_eq!(
+            fs::read(root.savedata().join("save002.dat")).unwrap(),
+            b"historical two"
+        );
+        assert_eq!(
+            fs::read(root.legacy().join("save002.dat")).unwrap(),
+            b"historical two"
+        );
+        assert!(root.legacy().join(IMPORTED).is_file());
+        assert!(root.savedata().join(IMPORTED).is_file());
+        assert!(!root.legacy().join(HISTORICAL_PENDING).exists());
     }
 
     #[cfg(target_os = "android")]
