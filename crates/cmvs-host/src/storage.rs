@@ -22,11 +22,37 @@ pub fn default_host_fs() -> Arc<dyn HostFs> {
 }
 
 const IMPORTED: &str = ".cmvs-legacy-imported";
+const HISTORICAL_PENDING: &str = ".cmvs-import-historical.tmp";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Opens `<root>/savedata`, importing legacy external saves once without overwriting local files,
 /// or falls back to `legacy` on read-only game media.
 pub fn game_savedata(root: &Path, legacy: &Path) -> io::Result<ProfileSystemSave> {
+    open_game_savedata(root, legacy, None)
+}
+
+/// Prefer game-local saves and use the stable Preview bank on read-only game media.
+/// A resolved `historical` bank can supply a one-time import, with an established
+/// Preview bank taking precedence. Historical files are never the active profile.
+pub fn game_savedata_with_legacy(
+    root: &Path,
+    preview: &Path,
+    historical: &Path,
+) -> io::Result<ProfileSystemSave> {
+    if !historical.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "historical save directory must be absolute",
+        ));
+    }
+    open_game_savedata(root, preview, Some(historical))
+}
+
+fn open_game_savedata(
+    root: &Path,
+    legacy: &Path,
+    historical: Option<&Path>,
+) -> io::Result<ProfileSystemSave> {
     let fs = default_host_fs();
     let profile = match ProfileSystemSave::open_game_savedata_with_fs(root, fs.clone()) {
         Ok(profile) => profile,
@@ -36,17 +62,118 @@ pub fn game_savedata(root: &Path, legacy: &Path) -> io::Result<ProfileSystemSave
                 io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
             ) =>
         {
-            return ProfileSystemSave::open_with_fs(legacy, root, fs);
+            let preview = ProfileSystemSave::open_with_fs(legacy, root, fs.clone())?;
+            seed_preview(&preview, root, historical, fs)?;
+            return Ok(preview);
         }
         Err(error) => return Err(error),
     };
-    let target = profile.directory();
-    if regular_file(&target.join(IMPORTED))? || !legacy.try_exists()? {
+    if regular_file(&profile.directory().join(IMPORTED))? {
         return Ok(profile);
     }
+    if legacy.try_exists()? {
+        let source = ProfileSystemSave::open_with_fs(legacy, root, fs.clone())?;
+        if historical.is_none() || has_established_saves(source.directory())? {
+            import_profile(&profile, &source)?;
+            return Ok(profile);
+        }
+    }
+    if let Some(historical) = historical
+        && let Some(source) = open_historical(root, historical, fs)?
+    {
+        import_profile(&profile, &source)?;
+    }
+    Ok(profile)
+}
+
+fn has_established_saves(directory: &Path) -> io::Result<bool> {
+    if regular_file(&directory.join(IMPORTED))? {
+        return Ok(true);
+    }
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if save_file(&name.to_string_lossy()) {
+            return Ok(true);
+        }
+        if name == "font-faces" {
+            real_directory(&entry.path())?;
+            for font in fs::read_dir(entry.path())? {
+                if font_face_file(&font?.file_name().to_string_lossy()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn open_historical(
+    root: &Path,
+    historical: &Path,
+    fs: Arc<dyn HostFs>,
+) -> io::Result<Option<ProfileSystemSave>> {
+    if !historical.try_exists()? {
+        return Ok(None);
+    }
+    real_directory(historical)?;
+    Ok(Some(ProfileSystemSave::open_with_fs(historical, root, fs)?))
+}
+
+fn seed_preview(
+    preview: &ProfileSystemSave,
+    root: &Path,
+    historical: Option<&Path>,
+    fs: Arc<dyn HostFs>,
+) -> io::Result<()> {
+    let target = preview.directory();
+    let pending = target.join(HISTORICAL_PENDING);
+    let resuming = regular_file(&pending)?;
+    if resuming && regular_file(&target.join(IMPORTED))? {
+        // The import committed before the previous process removed its journal.
+        return fs::remove_file(pending);
+    }
+    if !resuming && (historical.is_none() || has_established_saves(target)?) {
+        return Ok(());
+    }
+    let source = match historical {
+        Some(path) => open_historical(root, path, fs)?,
+        None => None,
+    };
+    let Some(source) = source else {
+        if resuming {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "historical CMVS save import cannot resume without its source",
+            ));
+        }
+        return Ok(());
+    };
+    let identity = source.directory().to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "historical save directory is not UTF-8",
+        )
+    })?;
+    if resuming {
+        if fs::read(&pending)? != identity.as_bytes() {
+            return Err(io::Error::other(
+                "historical CMVS save import source changed",
+            ));
+        }
+    } else {
+        let mut staged = Staged::new(target)?;
+        staged.file.write_all(identity.as_bytes())?;
+        staged.commit(&pending)?;
+    }
+    import_profile(preview, &source)?;
+    fs::remove_file(pending)
+}
+
+fn import_profile(profile: &ProfileSystemSave, source: &ProfileSystemSave) -> io::Result<()> {
+    let target = profile.directory();
     // Hold both locks throughout migration. An active legacy session must not
     // race copying, nor may a second local player scan a partial import.
-    let source = ProfileSystemSave::open_with_fs(legacy, root, fs)?;
     import_entries(
         fs::read_dir(source.directory())?.collect::<io::Result<Vec<_>>>()?,
         target,
@@ -55,8 +182,7 @@ pub fn game_savedata(root: &Path, legacy: &Path) -> io::Result<ProfileSystemSave
     // next launch. Partial failed imports are retried without replacing files.
     let mut staged = Staged::new(target)?;
     staged.file.write_all(b"1\n")?;
-    staged.commit(&target.join(IMPORTED))?;
-    Ok(profile)
+    staged.commit(&target.join(IMPORTED))
 }
 
 fn import_entries(mut entries: Vec<fs::DirEntry>, target: &Path) -> io::Result<()> {
@@ -79,23 +205,24 @@ fn import_entries(mut entries: Vec<fs::DirEntry>, target: &Path) -> io::Result<(
             for font in fs::read_dir(entry.path())? {
                 let font = font?;
                 let name = font.file_name();
-                let text = name.to_string_lossy();
-                let hash = if text.len() == 31
-                    && (text.starts_with("CMVS-U-") || text.starts_with("CMVS-F-"))
-                {
-                    Some(&text.as_bytes()[7..])
-                } else if text.len() == 29 && text.starts_with("file-") {
-                    Some(&text.as_bytes()[5..])
-                } else {
-                    None
-                };
-                if hash.is_some_and(|hash| hash.iter().all(u8::is_ascii_hexdigit)) {
+                if font_face_file(&name.to_string_lossy()) {
                     copy_missing(&font.path(), &fonts.join(name))?;
                 }
             }
         }
     }
     Ok(())
+}
+
+fn font_face_file(name: &str) -> bool {
+    let hash = if name.len() == 31 && (name.starts_with("CMVS-U-") || name.starts_with("CMVS-F-")) {
+        Some(&name.as_bytes()[7..])
+    } else if name.len() == 29 && name.starts_with("file-") {
+        Some(&name.as_bytes()[5..])
+    } else {
+        None
+    };
+    hash.is_some_and(|hash| hash.iter().all(u8::is_ascii_hexdigit))
 }
 
 fn save_file(name: &str) -> bool {
@@ -206,6 +333,191 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn historical_profile_fills_missing_local_files_only_once() {
+        let root = Fixture::new();
+        let historical = root.0.join("historical");
+        fs::create_dir(&historical).unwrap();
+        fs::create_dir(root.legacy()).unwrap();
+        fs::write(root.legacy().join(".cmvs-system.lock"), b"").unwrap();
+        fs::write(root.legacy().join(".cmvs-import-7-0.tmp"), b"stale").unwrap();
+        fs::create_dir(root.savedata()).unwrap();
+        fs::write(root.savedata().join("save001.dat"), b"local").unwrap();
+        fs::write(historical.join("save001.dat"), b"historical collision").unwrap();
+        fs::write(historical.join("save002.dat"), b"historical slot").unwrap();
+        let fonts = historical.join("font-faces");
+        fs::create_dir(&fonts).unwrap();
+        let font = "file-0123456789abcdef01234567";
+        fs::write(fonts.join(font), b"historical font mapping").unwrap();
+        let profile = game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).unwrap();
+        assert_eq!(
+            profile.directory(),
+            fs::canonicalize(root.savedata()).unwrap()
+        );
+        assert_eq!(
+            fs::read(root.savedata().join("save001.dat")).unwrap(),
+            b"local"
+        );
+        assert_eq!(
+            fs::read(root.savedata().join("save002.dat")).unwrap(),
+            b"historical slot"
+        );
+        assert_eq!(
+            fs::read(root.savedata().join("font-faces").join(font)).unwrap(),
+            b"historical font mapping"
+        );
+        assert_eq!(
+            fs::read(historical.join("save001.dat")).unwrap(),
+            b"historical collision"
+        );
+        assert!(!root.legacy().join("save002.dat").exists());
+        drop(profile);
+        fs::remove_file(root.savedata().join("save002.dat")).unwrap();
+        let _reopened =
+            game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).unwrap();
+        assert!(!root.savedata().join("save002.dat").exists());
+        assert!(root.savedata().join(IMPORTED).is_file());
+    }
+
+    #[test]
+    fn established_preview_bank_is_the_only_import_source() {
+        let root = Fixture::new();
+        let historical = root.0.join("historical");
+        fs::create_dir(&historical).unwrap();
+        fs::create_dir(root.legacy()).unwrap();
+        fs::write(root.legacy().join("save001.dat"), b"preview").unwrap();
+        fs::write(historical.join("save002.dat"), b"historical").unwrap();
+        let _opened = game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).unwrap();
+        assert_eq!(
+            fs::read(root.savedata().join("save001.dat")).unwrap(),
+            b"preview"
+        );
+        assert!(!root.savedata().join("save002.dat").exists());
+    }
+
+    #[test]
+    fn preview_migration_marker_prevents_resurrection_from_history() {
+        let root = Fixture::new();
+        let historical = root.0.join("historical");
+        fs::create_dir(&historical).unwrap();
+        fs::create_dir(root.legacy()).unwrap();
+        fs::write(root.legacy().join(IMPORTED), b"1\n").unwrap();
+        fs::write(historical.join("save002.dat"), b"deleted slot").unwrap();
+        let _opened = game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).unwrap();
+        assert!(root.savedata().join(IMPORTED).is_file());
+        assert!(!root.savedata().join("save002.dat").exists());
+    }
+
+    #[test]
+    fn historical_import_requires_its_profile_lock_and_refuses_orphaned_backups() {
+        let root = Fixture::new();
+        let historical = root.0.join("historical");
+        let held = ProfileSystemSave::open(&historical, &root.game()).unwrap();
+        fs::write(historical.join("save001.dat"), b"legacy").unwrap();
+        let busy = game_savedata_with_legacy(&root.game(), &root.legacy(), &historical)
+            .err()
+            .unwrap();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        assert!(!root.savedata().join(IMPORTED).exists());
+        assert!(!root.savedata().join("save001.dat").exists());
+        drop(held);
+        fs::write(historical.join("system.bak"), b"orphaned backup").unwrap();
+        assert!(game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).is_err());
+        assert!(!root.savedata().join("save001.dat").exists());
+        fs::remove_file(historical.join("system.bak")).unwrap();
+        let _opened = game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).unwrap();
+        assert_eq!(
+            fs::read(root.savedata().join("save001.dat")).unwrap(),
+            b"legacy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn historical_bank_cannot_be_a_symlink() {
+        let root = Fixture::new();
+        let target = root.0.join("elsewhere");
+        let historical = root.0.join("historical");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("save002.dat"), b"elsewhere").unwrap();
+        std::os::unix::fs::symlink(&target, &historical).unwrap();
+        assert!(game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).is_err());
+        assert!(!root.savedata().join("save002.dat").exists());
+        assert!(!target.join(".cmvs-system.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn historical_bank_seeds_preview_when_game_media_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Fixture::new();
+        let historical = root.0.join("historical");
+        fs::create_dir(&historical).unwrap();
+        fs::write(historical.join("save001.dat"), b"historical").unwrap();
+        fs::set_permissions(root.game(), fs::Permissions::from_mode(0o555)).unwrap();
+        let result = game_savedata_with_legacy(&root.game(), &root.legacy(), &historical);
+        fs::set_permissions(root.game(), fs::Permissions::from_mode(0o755)).unwrap();
+        let opened = result.unwrap();
+        if root.savedata().exists() {
+            return;
+        }
+        assert_eq!(opened.directory(), fs::canonicalize(root.legacy()).unwrap());
+        assert_eq!(
+            fs::read(root.legacy().join("save001.dat")).unwrap(),
+            b"historical"
+        );
+        assert_eq!(
+            fs::read(historical.join("save001.dat")).unwrap(),
+            b"historical"
+        );
+        assert!(root.legacy().join(IMPORTED).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_historical_preview_import_retries_only_the_original_bank() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Fixture::new();
+        let historical = root.0.join("historical");
+        let other = root.0.join("other");
+        fs::create_dir(&historical).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::create_dir(root.legacy()).unwrap();
+        fs::write(historical.join("save001.dat"), b"historical one").unwrap();
+        fs::write(historical.join("save002.dat"), b"historical two").unwrap();
+        fs::write(other.join("save002.dat"), b"another bank").unwrap();
+        fs::write(root.legacy().join("save001.dat"), b"historical one").unwrap();
+        fs::write(
+            root.legacy().join(HISTORICAL_PENDING),
+            fs::canonicalize(&historical).unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(root.game(), fs::Permissions::from_mode(0o555)).unwrap();
+        let code = (|| {
+            let absent = game_savedata(&root.game(), &root.legacy());
+            if root.savedata().exists() {
+                // Privileged runners can write to a 0555 directory.
+                return;
+            }
+            assert_eq!(absent.err().unwrap().kind(), io::ErrorKind::NotFound);
+            assert!(game_savedata_with_legacy(&root.game(), &root.legacy(), &other).is_err());
+            assert!(!root.legacy().join("save002.dat").exists());
+            let _opened =
+                game_savedata_with_legacy(&root.game(), &root.legacy(), &historical).unwrap();
+            assert_eq!(
+                fs::read(root.legacy().join("save002.dat")).unwrap(),
+                b"historical two"
+            );
+            assert!(root.legacy().join(IMPORTED).is_file());
+            assert!(!root.legacy().join(HISTORICAL_PENDING).exists());
+        });
+        let result = std::panic::catch_unwind(code);
+        fs::set_permissions(root.game(), fs::Permissions::from_mode(0o755)).unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
         }
     }
 

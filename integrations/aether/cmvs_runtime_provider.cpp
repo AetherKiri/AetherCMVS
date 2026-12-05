@@ -21,7 +21,7 @@ namespace {
 struct Runtime {
     CmvsHost* core = cmvs_host_create();
     engine_runtime_host_v1_t host{};
-    std::string writable, font, error;
+    std::string writable, legacy_save_root, font, error;
     uint64_t read_serial = 0;
     bool opened = false, native_audio = true;
     ~Runtime() {
@@ -88,7 +88,10 @@ engine_result_t Open(void* p, const char* path, const char* startup) {
         for (unsigned char b : root) { hash ^= b; hash *= 1099511628211ull; }
         char name[17]; std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(hash));
         auto user = (std::filesystem::path(r.writable) / "cmvs" / name).string();
-        auto result = r.result(cmvs_host_open_game_savedata(r.core, root.c_str(), user.c_str(), r.font.c_str(), r.native_audio));
+        auto result = r.result(r.legacy_save_root.empty()
+            ? cmvs_host_open_game_savedata(r.core, root.c_str(), user.c_str(), r.font.c_str(), r.native_audio)
+            : cmvs_host_open_game_savedata_with_legacy(r.core, root.c_str(), user.c_str(),
+                r.legacy_save_root.c_str(), r.font.c_str(), r.native_audio));
         // Opening from Aether's library starts a new session. Some games would
         // otherwise reload their automatic resume slot even in a fresh VM.
         if (result == ENGINE_RESULT_OK) result = r.result(cmvs_host_skip_auto_resume(r.core));
@@ -113,6 +116,16 @@ engine_result_t Option(void* p, const engine_option_t* o) {
         if (r.font == value) return ENGINE_RESULT_OK;
         if (r.opened) return ENGINE_RESULT_INVALID_STATE;
         r.font = value; return ENGINE_RESULT_OK;
+    }
+    if (key == "cmvs.legacy_save_root") {
+        if (r.legacy_save_root == value) return ENGINE_RESULT_OK;
+        if (r.opened) return ENGINE_RESULT_INVALID_STATE;
+        try {
+            if (!value.empty() && !std::filesystem::u8path(value).is_absolute())
+                return ENGINE_RESULT_INVALID_ARGUMENT;
+        } catch (const std::filesystem::filesystem_error&) { return ENGINE_RESULT_INVALID_ARGUMENT; }
+        r.legacy_save_root = value;
+        return ENGINE_RESULT_OK;
     }
     if (key == "cmvs_native_audio") {
         if (value != "true" && value != "false" && value != "1" && value != "0") return ENGINE_RESULT_INVALID_ARGUMENT;

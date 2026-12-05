@@ -41,7 +41,7 @@ pub use session::{
 #[cfg(all(target_os = "android", feature = "std-fs"))]
 pub use storage::AndroidHostFs;
 #[cfg(feature = "std-fs")]
-pub use storage::{default_host_fs, game_savedata};
+pub use storage::{default_host_fs, game_savedata, game_savedata_with_legacy};
 
 /// Result of one `Player::tick` slice. A budget slice does not publish a partial frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub enum TickOutcome {
 mod player {
     use crate::{
         EncodingPolicy, GameBootstrap, HostBackend, HostSession, KeyBindingPolicy, PlayerError,
-        SessionConfig, TickOutcome, default_host_fs, game_savedata,
+        SessionConfig, TickOutcome, default_host_fs, game_savedata, game_savedata_with_legacy,
     };
     use cmvs_core::{
         format::system_save::ProfileSystemSave,
@@ -112,6 +112,23 @@ mod player {
             Self::open_with_profile(
                 root,
                 || Ok(game_savedata(root, legacy)?),
+                font_path,
+                native_audio,
+            )
+            .map_err(PlayerError::Initialization)
+        }
+
+        /// Opt into historical import while keeping Preview as the external writable profile.
+        pub fn open_game_savedata_with_legacy(
+            root: &Path,
+            preview: &Path,
+            historical: &Path,
+            font_path: &Path,
+            native_audio: bool,
+        ) -> Result<Self, PlayerError> {
+            Self::open_with_profile(
+                root,
+                || Ok(game_savedata_with_legacy(root, preview, historical)?),
                 font_path,
                 native_audio,
             )
