@@ -26,6 +26,12 @@ int32_t cmvs_host_open(CmvsHost *, const char *game, const char *user,
 int32_t cmvs_host_open_game_savedata(CmvsHost *, const char *game,
                                     const char *legacy_user, const char *font,
                                     int32_t native_audio);
+/* Add an optional historical source to game-local storage. A non-null
+ * historical_user must be the absolute, already resolved per-game bank.
+ * preview_user remains the only writable fallback for read-only game media. */
+int32_t cmvs_host_open_game_savedata_with_legacy(CmvsHost *, const char *game,
+                                    const char *preview_user, const char *historical_user,
+                                    const char *font, int32_t native_audio);
 /* After open, before the first tick: bypass verified startup auto-load flags.
  * Games without a recorded auto-load policy are unchanged. Saves and explicit
  * load operations remain available. Returns -1 if called after startup. */

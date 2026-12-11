@@ -88,7 +88,7 @@ pub unsafe extern "C" fn cmvs_host_open(
     font: *const c_char,
     audio: i32,
 ) -> i32 {
-    unsafe { open(handle, game, user, font, audio, false) }
+    unsafe { open(handle, game, user, font, audio, false, std::ptr::null()) }
 }
 /// Explicit game-local storage policy; `user` remains the legacy/fallback path.
 #[unsafe(no_mangle)]
@@ -99,8 +99,22 @@ pub unsafe extern "C" fn cmvs_host_open_game_savedata(
     font: *const c_char,
     audio: i32,
 ) -> i32 {
-    unsafe { open(handle, game, user, font, audio, true) }
+    unsafe { open(handle, game, user, font, audio, true, std::ptr::null()) }
 }
+/// Prefer game-local saves, using `preview` as the only writable fallback.
+/// A non-null `historical` is an authorized absolute source bank.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cmvs_host_open_game_savedata_with_legacy(
+    handle: *mut Handle,
+    game: *const c_char,
+    preview: *const c_char,
+    historical: *const c_char,
+    font: *const c_char,
+    audio: i32,
+) -> i32 {
+    unsafe { open(handle, game, preview, font, audio, true, historical) }
+}
+
 unsafe fn open(
     handle: *mut Handle,
     game: *const c_char,
@@ -108,6 +122,7 @@ unsafe fn open(
     font: *const c_char,
     audio: i32,
     game_savedata: bool,
+    historical: *const c_char,
 ) -> i32 {
     let Some(h) = (unsafe { handle.as_mut() }) else {
         return -1;
@@ -121,6 +136,16 @@ unsafe fn open(
             let game = unsafe { CStr::from_ptr(game) }.to_str()?;
             let user = unsafe { CStr::from_ptr(user) }.to_str()?;
             let font = unsafe { CStr::from_ptr(font) }.to_str()?;
+            if !historical.is_null() {
+                let historical = unsafe { CStr::from_ptr(historical) }.to_str()?;
+                return Ok(Player::open_game_savedata_with_legacy(
+                    Path::new(game),
+                    Path::new(user),
+                    Path::new(historical),
+                    Path::new(font),
+                    audio != 0,
+                )?);
+            }
             let open_player = if game_savedata {
                 Player::open_game_savedata
             } else {
